@@ -1,0 +1,95 @@
+(* --- CHANNELS --- *)
+free ch : channel. 
+free chAnon : channel [private]. 
+
+(* --- CONSTANTS --- *)
+free v0, v1 : bitstring [private].
+free VoterA, VoterB : bitstring.
+
+(* --- TABLES --- *)
+table registered_ids(bitstring).
+table received_ballots(bitstring).
+table opened_ballots(bitstring).
+
+(* --- EVENTS --- *)
+event vote_counted(bitstring).
+
+(* --- CRYPTOGRAPHY --- *)
+fun pk(bitstring): bitstring.
+fun sign(bitstring, bitstring): bitstring.
+reduc forall m:bitstring, k:bitstring; checksign(sign(m,k), pk(k)) = m.
+
+fun blind(bitstring, bitstring): bitstring.
+fun unblind(bitstring, bitstring): bitstring.
+equation forall m:bitstring, r:bitstring, k:bitstring;
+    unblind(sign(blind(m, r), k), r) = sign(m, k).
+
+fun commit(bitstring, bitstring): bitstring.
+reduc forall m:bitstring, r:bitstring; opencommit(commit(m,r), r) = m.
+
+(* --- PROCESSES --- *)
+
+let processVoter(id:bitstring, vote:bitstring, pkAdmin:bitstring) =
+    new rc:bitstring; // cheia seifului
+    new rb:bitstring; // masca plicului
+    let c = commit(vote, rc) in
+    let blinded_msg = blind(c, rb) in
+    
+    (* PHASE 0: Registration *)
+    out(ch, (id, blinded_msg));
+    in(ch, sig_blinded:bitstring);
+    
+    if checksign(sig_blinded, pkAdmin) = blinded_msg then (
+        (* PHASE 1: Casting *)
+        phase 1;
+        let s = unblind(sig_blinded, rb) in
+        out(chAnon, s); 
+
+        (* PHASE 2: Opening *)
+        phase 2;
+        out(chAnon, (c, rc))
+    ).
+
+let processAdmin(skAdmin:bitstring) =
+    ! in(ch, (id:bitstring, blinded_m:bitstring));
+    get registered_ids(=id) in 0 
+    else (
+        insert registered_ids(id);
+        out(ch, sign(blinded_m, skAdmin))
+    ).
+
+let processCollector(pkAdmin:bitstring) =
+    (
+        (* Sub-proces Phase 1: Primeste si valideaza *)
+        phase 1;
+        ! in(chAnon, s:bitstring);
+        let c = checksign(s, pkAdmin) in
+        get received_ballots(=c) in 0
+        else insert received_ballots(c)
+    ) | (
+        (* Sub-proces Phase 2: Deschide voturile *)
+        phase 2;
+        ! in(chAnon, (c_check:bitstring, rc_check:bitstring));
+        get received_ballots(=c_check) in (
+            get opened_ballots(=c_check) in 0
+            else (
+                insert opened_ballots(c_check);
+                let vote = opencommit(c_check, rc_check) in
+                event vote_counted(vote);
+                out(ch, vote)
+            )
+        ) else 0
+    ).
+
+(* --- MAIN PROCESS --- *)
+
+process
+    new skAdmin: bitstring;
+    let pkAdmin = pk(skAdmin) in
+    out(ch, pkAdmin);
+    (
+        processVoter(VoterA, choice[v0, v1], pkAdmin) | 
+        processVoter(VoterB, choice[v1, v0], pkAdmin) | 
+        processAdmin(skAdmin) |
+        processCollector(pkAdmin)
+    )
